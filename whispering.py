@@ -36,7 +36,7 @@ RESET, DIM = "\033[0m", "\033[2m"
 
 KM_MODEL_DIR = Path.home() / ".local/share/whispering/whisper-turbo-khmer-v9"  # default model folder
 KM_PORT = 13399  # the built-in Khmer engine, khmer_server.py
-KM_LANG = {"km": "km", "mixed": "auto"}  # our --language -> ?language= (mixed needs a khmer-speech server)
+KM_LANG = {"km": "km", "mixed": "auto"}  # our --language -> ?language= (mixed needs a --km-url server)
 KM_MAX_SECONDS = 25  # cut long unbroken speech so the model stays under its 30 s window
 KM_PENDING = []  # (stream, lang, pcm, cut) left over at Ctrl+C, transcribed before exit
 
@@ -244,15 +244,15 @@ def start_khmer_server(model):
     sys.exit(f"the Khmer engine did not start in 30 minutes; see {logpath}")
 
 
-def check_khmer_speech(url):
-    """--km-url: Khmer pieces go to a khmer-speech server instead. Stop if it isn't up."""
+def check_km_server(url):
+    """--km-url: Khmer pieces go to that speech server instead. Stop if it isn't up."""
     try:
         st = http_json(url, timeout=3)
     except Exception:
-        sys.exit(f"no khmer-speech server answering at {url} (--km-url).\n"
+        sys.exit(f"no speech server answering at {url} (--km-url).\n"
                  "Start it, or leave out --km-url to use the built-in Khmer engine (--language km only).")
     if st.get("error"):
-        sys.exit(f"khmer-speech at {url} reports an error: {st['error']}")
+        sys.exit(f"the speech server at {url} reports an error: {st['error']}")
 
 
 def post_pcm(url, pcm, lang):
@@ -362,7 +362,7 @@ def main():
     p.add_argument("--km-model", default=os.environ.get("WHISPERING_KM_MODEL", str(KM_MODEL_DIR)),
                    help=f"folder holding whisper-turbo-khmer-v9 (default {KM_MODEL_DIR}, env WHISPERING_KM_MODEL)")
     p.add_argument("--km-url", default=os.environ.get("WHISPERING_KM_URL"),
-                   help="send Khmer pieces to this khmer-speech server instead of the built-in engine, "
+                   help="send Khmer pieces to this speech server instead of the built-in engine (see README), "
                    "e.g. http://127.0.0.1:8090 (env WHISPERING_KM_URL)")
     p.add_argument("--summary", action="store_true",
                    help="at the end, summarise without asking (local model, see SUMMARY below)")
@@ -408,11 +408,11 @@ def main():
 
     km_url = server = None
     if "mixed" in langs and not a.km_url:
-        sys.exit("--language mixed picks Khmer or English for each piece, which needs a khmer-speech server:\n"
+        sys.exit("--language mixed picks Khmer or English for each piece, which needs a speech server that detects the language:\n"
                  "add --km-url <server> (or WHISPERING_KM_URL). Without one, use km for a Khmer side.")
     if a.km_url and langs & set(KM_LANG):
         km_url = a.km_url.rstrip("/")
-        check_khmer_speech(km_url)
+        check_km_server(km_url)
     elif "km" in langs:
         km_url, server = start_khmer_server(Path(a.km_model).expanduser())
 
@@ -433,8 +433,8 @@ def main():
     if log:
         screen.info(f"saving to {log.name}")
     for name, (src, lang) in streams.items():
-        engine = {"km": f"Khmer, khmer-speech at {km_url}" if a.km_url else f"Khmer model in {a.km_model} (local, CPU)",
-                  "mixed": f"Khmer or English per piece, khmer-speech at {km_url}"}.get(lang, f"Lemonade {a.model}")
+        engine = {"km": f"Khmer, speech server at {km_url}" if a.km_url else f"Khmer model in {a.km_model} (local, CPU)",
+                  "mixed": f"Khmer or English per piece, speech server at {km_url}"}.get(lang, f"Lemonade {a.model}")
         auto = f" ({why})" if src == {"mic": mic_default, "spk": spk_default}[name] else ""
         screen.info(f"{name}: {src}{auto} -> {engine}")
     if turn_detection:

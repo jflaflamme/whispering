@@ -51,7 +51,7 @@ whispering --language km     # Khmer, with a local Khmer model (see below)
 whispering --summary         # summarise at the end without asking
 whispering --summarize FILE  # summarise an existing transcript
 whispering --spk-language km # you in English, the other side in Khmer
-whispering --language mixed --km-url <server>  # Khmer and English per piece (khmer-speech server)
+whispering --language mixed --km-url <server>  # Khmer and English per piece (needs a speech server)
 ```
 
 - Finished lines scroll with a timestamp, `mic` in cyan and `spk` in yellow. The grey lines at the bottom show text still being recognised. A line is finalised when the speaker pauses for 0.8 s (change with `--pause`).
@@ -96,8 +96,8 @@ This switches both streams to [whisper-turbo-khmer-v9](https://huggingface.co/1m
 - **Accuracy:** on 100 random clips of the FLEURS Khmer test set, about **13% of characters wrong**, against 90 to 102% for Lemonade's Whisper. FLEURS is clearly read speech; real calls (fillers, overlapping voices, phone audio) come out noticeably worse, and names and English words inside Khmer speech are often mangled.
 - **Speed:** about 4 to 5 times faster than real time on a Ryzen AI Max laptop (16 cores). Slower CPUs may fall behind on long calls; `--threads N` on `khmer_server.py` sets the core count.
 - **One language per side:** each side uses one engine for the whole run. When you speak English and the other side speaks Khmer, use `whispering --spk-language km` (your mic stays on Lemonade's Whisper). `--mic-language km` does the opposite, and `--language km` makes both sides Khmer. With `km`, English words come out in Khmer letters.
-- **Optional, a khmer-speech server (`--km-url`):** `--km-url <server>` (or `WHISPERING_KM_URL`) sends the Khmer pieces to a khmer-speech-compatible server instead of the built-in engine: `POST <server>/transcribe?language=km|auto` with the same 16 kHz mono PCM, answering `{"text": ...}`. khmer-speech is Innolabs' own speech service, not part of this repository; you don't need it for `--language km`.
-- **Khmer and English on one side (`mixed`):** `--language mixed --km-url <server>` (also per side) lets the server check each piece: English pieces are written by Whisper, Khmer ones by the Khmer model. It needs such a server, because the built-in engine has no language check. The choice is per piece, so a sentence that switches language halfway still comes out in one of the two, and short pieces (a second or two) are more often guessed wrong.
+- **Optional, a speech server (`--km-url`):** `--km-url <server>` (or `WHISPERING_KM_URL`) sends the Khmer pieces to a speech server instead of the built-in engine, for example one with a GPU. It is not a standard API, so the server has to answer exactly this: `GET <server>/` with a JSON status (`200`, optionally `{"error": ...}`), and `POST <server>/transcribe?language=km|auto` with the piece as raw 16 kHz mono s16le PCM in the body, answering `{"text": ...}`. You don't need one for `--language km`.
+- **Khmer and English on one side (`mixed`):** `--language mixed --km-url <server>` (also per side) sends `language=auto`, and lets a server that can tell the two apart check each piece: English pieces are written by Whisper, Khmer ones by the Khmer model. It needs such a server, because the built-in engine has no language check; a server that only does Khmer gives Khmer for everything. The choice is per piece, so a sentence that switches language halfway still comes out in one of the two, and short pieces (a second or two) are more often guessed wrong.
 
 Khmer support is on the `khmer` branch until it has been tested.
 
