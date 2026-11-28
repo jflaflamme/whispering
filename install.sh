@@ -68,4 +68,4 @@ fi
 
 say ""
 say "Done. Run:  whispering        (Ctrl+C to stop, transcripts go to ~/transcripts/)"
-say "Khmer:     whispering --language km   (first run downloads the Khmer model, about 2 GB)"
+say "Khmer:     whispering --language km   (needs the whisper-turbo-khmer-v9 model in a local folder, see the README)"
