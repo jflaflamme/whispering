@@ -16,8 +16,8 @@ folder on the CPU and answers POST /transcribe (body: 16 kHz mono s16le PCM) wit
 {"text": "...", "speech": bool}. Clips with no voice (Silero VAD) return an empty text
 instead of a guess. Listens on 127.0.0.1 only.
 
-clean() is also in khmer-speech (khmer_speech/text.py) on purpose, so this works without it:
-a fix in one is copied to the other.
+clean() is also kept, on purpose, in the separate speech server that --km-url can point to,
+so this works without it: a fix in one is copied to the other.
 """
 
 import argparse
