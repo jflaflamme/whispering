@@ -11,10 +11,13 @@
 # ///
 """Local Khmer speech-to-text server for `whispering --language km`.
 
-Runs the Khmer fine-tune of Whisper large-v3-turbo on the CPU and answers
-POST /transcribe (body: 16 kHz mono s16le PCM) with {"text": "..."}.
-Clips with no voice (Silero VAD) return an empty text instead of a guess.
-Listens on 127.0.0.1 only.
+Runs whisper-turbo-khmer-v9 (a Khmer fine-tune of Whisper large-v3-turbo) from a local
+folder on the CPU and answers POST /transcribe (body: 16 kHz mono s16le PCM) with
+{"text": "...", "speech": bool}. Clips with no voice (Silero VAD) return an empty text
+instead of a guess. Listens on 127.0.0.1 only.
+
+clean() is also in khmer-speech (khmer_speech/text.py) on purpose, so this works without it:
+a fix in one is copied to the other.
 """
 
 import argparse
@@ -29,8 +32,6 @@ import torch
 from silero_vad import get_speech_timestamps, load_silero_vad
 from transformers import pipeline
 
-MODEL = "1morecupofhottea/whisper-turbo-khmer-v9"
-REVISION = "f8644583afbf77707a0fc75eef36f80d116eeb1f"
 RATE = 16000
 
 KHMER = "ក-៿᧠-᧿"
@@ -49,14 +50,14 @@ def clean(text):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--model", default=MODEL, help="model id or local path")
+    p.add_argument("--model", required=True, help="folder holding whisper-turbo-khmer-v9")
     p.add_argument("--port", type=int, default=13399)
     p.add_argument("--threads", type=int, default=0, help="CPU threads (default: half the logical cores)")
     a = p.parse_args()
 
     torch.set_num_threads(a.threads or max(1, (os.cpu_count() or 2) // 2))  # physical cores
-    kwargs = {} if "/" not in a.model or a.model.startswith("/") else {"revision": REVISION}
-    asr = pipeline("automatic-speech-recognition", model=a.model, device="cpu", **kwargs)
+    asr = pipeline("automatic-speech-recognition", model=a.model, device="cpu")
+    asr({"raw": np.zeros(RATE, dtype=np.float32), "sampling_rate": RATE})  # warm-up: the first real piece is not slower
     vad = load_silero_vad()
     lock = threading.Lock()
 
@@ -76,7 +77,7 @@ def main():
             self.reply(200, {"status": "ok", "model": a.model})
 
         def do_POST(self):
-            if self.path != "/transcribe":
+            if self.path.split("?")[0] != "/transcribe":  # ?language=km from whispering is ignored
                 return self.reply(404, {"error": "POST /transcribe"})
             pcm = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768

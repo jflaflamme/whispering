@@ -34,10 +34,11 @@ CHUNK_BYTES = RATE * 2 // 10  # 100 ms of s16le mono
 COLORS = {"mic": "\033[1;36m", "spk": "\033[1;33m"}
 RESET, DIM = "\033[0m", "\033[2m"
 
-KM_MODEL = "1morecupofhottea/whisper-turbo-khmer-v9"
-KM_PORT = 13399
+KM_MODEL_DIR = Path.home() / ".local/share/whispering/whisper-turbo-khmer-v9"  # default model folder
+KM_PORT = 13399  # the built-in Khmer engine, khmer_server.py
+KM_LANG = {"km": "km", "mixed": "auto"}  # our --language -> ?language= (mixed needs a khmer-speech server)
 KM_MAX_SECONDS = 25  # cut long unbroken speech so the model stays under its 30 s window
-KM_PENDING = []  # (stream, pcm, cut) left over at Ctrl+C, transcribed before exit
+KM_PENDING = []  # (stream, lang, pcm, cut) left over at Ctrl+C, transcribed before exit
 
 
 OUR_APPS = {"pacat", "parec", "ffmpeg", "python3", "python"}  # our own recorders, not the call
@@ -211,17 +212,24 @@ def find_khmer_server():
 
 
 def start_khmer_server(model):
-    """Reuse a running Khmer server, or start one and return its process."""
+    """The built-in Khmer engine: reuse a running khmer_server, or start one with the model
+    folder and return its process."""
     url = f"http://127.0.0.1:{KM_PORT}"
     try:
         http_json(url, timeout=2)
         return url, None
     except Exception:
         pass
+    if not (Path(model) / "config.json").exists():
+        sys.exit(f"Khmer model not found in {model}\n"
+                 "--language km needs whisper-turbo-khmer-v9 in a local folder: put it there, or point to it\n"
+                 "with --km-model <folder> or WHISPERING_KM_MODEL. The model must be obtained separately\n"
+                 "(its Hugging Face page, 1morecupofhottea/whisper-turbo-khmer-v9, no longer serves downloads);\n"
+                 "whispering does not download or host it.")
     logpath = Path.home() / ".cache/whispering/khmer_server.log"
     logpath.parent.mkdir(parents=True, exist_ok=True)
-    print("# starting the Khmer model (the first run downloads about 2 GB)…", flush=True)
-    proc = subprocess.Popen([str(find_khmer_server()), "--model", model, "--port", str(KM_PORT)],
+    print("# starting the Khmer model (the first run installs PyTorch for the CPU, about 1 GB)…", flush=True)
+    proc = subprocess.Popen([str(find_khmer_server()), "--model", str(model), "--port", str(KM_PORT)],
                             stdout=open(logpath, "w"), stderr=subprocess.STDOUT,
                             start_new_session=True)  # so Ctrl+C doesn't kill it mid-request
     for _ in range(1800):
@@ -230,16 +238,27 @@ def start_khmer_server(model):
             return url, proc
         except Exception:
             if proc.poll() is not None:
-                sys.exit(f"the Khmer server stopped; see {logpath}")
+                sys.exit(f"the Khmer engine stopped; see {logpath}")
             time.sleep(1)
     proc.terminate()
-    sys.exit(f"the Khmer server did not start in 30 minutes; see {logpath}")
+    sys.exit(f"the Khmer engine did not start in 30 minutes; see {logpath}")
 
 
-def post_pcm(url, pcm):
-    req = urllib.request.Request(f"{url}/transcribe", data=pcm,
+def check_khmer_speech(url):
+    """--km-url: Khmer pieces go to a khmer-speech server instead. Stop if it isn't up."""
+    try:
+        st = http_json(url, timeout=3)
+    except Exception:
+        sys.exit(f"no khmer-speech server answering at {url} (--km-url).\n"
+                 "Start it, or leave out --km-url to use the built-in Khmer engine (--language km only).")
+    if st.get("error"):
+        sys.exit(f"khmer-speech at {url} reports an error: {st['error']}")
+
+
+def post_pcm(url, pcm, lang):
+    req = urllib.request.Request(f"{url}/transcribe?language={KM_LANG[lang]}", data=pcm,
                                  headers={"Content-Type": "application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.urlopen(req, timeout=120) as r:  # the first piece loads the models
         return json.loads(r.read().decode()).get("text", "")
 
 
@@ -248,8 +267,8 @@ def rms(chunk):
     return math.sqrt(sum(v * v for v in a) / max(len(a), 1)) / 32768
 
 
-async def run_stream_km(name, source, km_url, screen, gain, pause, threshold):
-    """Khmer mode: cut the audio at pauses ourselves and send each piece to khmer_server."""
+async def run_stream_km(name, source, lang, km_url, screen, gain, pause, threshold):
+    """Khmer mode: cut the audio at pauses ourselves and send each piece to the Khmer engine."""
     proc = await asyncio.create_subprocess_exec(
         "parec", "-d", source, "--format=s16le", f"--rate={RATE}", "--channels=1",
         "--latency-msec=50", "--raw",
@@ -263,12 +282,12 @@ async def run_stream_km(name, source, km_url, screen, gain, pause, threshold):
             pcm = await queue.get()
             screen.status(name, "(transcribing…)")
             try:
-                text = await asyncio.to_thread(post_pcm, km_url, pcm)
+                text = await asyncio.to_thread(post_pcm, km_url, pcm, lang)
             except asyncio.CancelledError:
-                KM_PENDING.append((name, pcm, False))
+                KM_PENDING.append((name, lang, pcm, False))
                 raise
             except Exception as e:
-                screen.info(f"{name}: Khmer server error: {e}")
+                screen.info(f"{name}: Khmer engine error: {e}")
                 continue
             screen.status(name, "")
             if text:
@@ -302,10 +321,11 @@ async def run_stream_km(name, source, km_url, screen, gain, pause, threshold):
     finally:
         await stop_parec(proc)
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)  # the piece in flight goes first
         while not queue.empty():
-            KM_PENDING.append((name, queue.get_nowait(), False))
+            KM_PENDING.append((name, lang, queue.get_nowait(), False))
         if in_speech and speech_ms >= 300:
-            KM_PENDING.append((name, bytes(buf), True))
+            KM_PENDING.append((name, lang, bytes(buf), True))
 
 
 def apply_gain(chunk, gain):
@@ -332,14 +352,18 @@ def main():
                    help="silence that ends a line (Lemonade default 0.8)")
     p.add_argument("--threshold", type=float,
                    help="loudness that counts as speech (Lemonade default 0.01); raise if silence produces text")
-    p.add_argument("--language", choices=["auto", "km"], default="auto",
-                   help="auto: Lemonade's Whisper (English and most languages); km: a local Khmer model")
-    p.add_argument("--mic-language", choices=["auto", "km"],
+    p.add_argument("--language", choices=["auto", "km", "mixed"], default="auto",
+                   help="auto: Lemonade's Whisper (English and most languages); km: Khmer, with a local "
+                   "Khmer model; mixed: Khmer and English, chosen per piece (needs --km-url)")
+    p.add_argument("--mic-language", choices=["auto", "km", "mixed"],
                    help="language for the mic only (default: --language)")
-    p.add_argument("--spk-language", choices=["auto", "km"],
+    p.add_argument("--spk-language", choices=["auto", "km", "mixed"],
                    help="language for the other side only (default: --language)")
-    p.add_argument("--km-model", default=os.environ.get("WHISPERING_KM_MODEL", KM_MODEL),
-                   help="Khmer model id or local path (env WHISPERING_KM_MODEL)")
+    p.add_argument("--km-model", default=os.environ.get("WHISPERING_KM_MODEL", str(KM_MODEL_DIR)),
+                   help=f"folder holding whisper-turbo-khmer-v9 (default {KM_MODEL_DIR}, env WHISPERING_KM_MODEL)")
+    p.add_argument("--km-url", default=os.environ.get("WHISPERING_KM_URL"),
+                   help="send Khmer pieces to this khmer-speech server instead of the built-in engine, "
+                   "e.g. http://127.0.0.1:8090 (env WHISPERING_KM_URL)")
     p.add_argument("--summary", action="store_true",
                    help="at the end, summarise without asking (local model, see SUMMARY below)")
     p.add_argument("--summary-model", metavar="NAME",
@@ -383,8 +407,14 @@ def main():
         ws_url = f"ws://{host}:{ws_port}/realtime?model={a.model}"
 
     km_url = server = None
-    if "km" in langs:
-        km_url, server = start_khmer_server(a.km_model)
+    if "mixed" in langs and not a.km_url:
+        sys.exit("--language mixed picks Khmer or English for each piece, which needs a khmer-speech server:\n"
+                 "add --km-url <server> (or WHISPERING_KM_URL). Without one, use km for a Khmer side.")
+    if a.km_url and langs & set(KM_LANG):
+        km_url = a.km_url.rstrip("/")
+        check_khmer_speech(km_url)
+    elif "km" in langs:
+        km_url, server = start_khmer_server(Path(a.km_model).expanduser())
 
     turn_detection = {}
     if a.pause is not None:
@@ -403,7 +433,8 @@ def main():
     if log:
         screen.info(f"saving to {log.name}")
     for name, (src, lang) in streams.items():
-        engine = f"Khmer model {a.km_model} (local, CPU)" if lang == "km" else f"Lemonade {a.model}"
+        engine = {"km": f"Khmer, khmer-speech at {km_url}" if a.km_url else f"Khmer model in {a.km_model} (local, CPU)",
+                  "mixed": f"Khmer or English per piece, khmer-speech at {km_url}"}.get(lang, f"Lemonade {a.model}")
         auto = f" ({why})" if src == {"mic": mic_default, "spk": spk_default}[name] else ""
         screen.info(f"{name}: {src}{auto} -> {engine}")
     if turn_detection:
@@ -414,8 +445,8 @@ def main():
         tasks = []
         for n, (src, lang) in streams.items():
             gain = a.mic_gain if n == "mic" else 1.0
-            if lang == "km":
-                tasks.append(run_stream_km(n, src, km_url, screen, gain, pause, threshold))
+            if lang in KM_LANG:
+                tasks.append(run_stream_km(n, src, lang, km_url, screen, gain, pause, threshold))
             else:
                 tasks.append(run_stream(n, src, ws_url, screen, gain, turn_detection))
         await asyncio.gather(*tasks)
@@ -426,12 +457,12 @@ def main():
         pass
     finally:
         screen.flush_partials()
-        for name, pcm, cut in KM_PENDING:
+        for name, lang, pcm, cut in KM_PENDING:
             screen.status(name, "(finishing…)")
             try:
-                text = post_pcm(km_url, pcm)
+                text = post_pcm(km_url, pcm, lang)
             except Exception as e:
-                screen.info(f"{name}: Khmer server error: {e}")
+                screen.info(f"{name}: Khmer engine error: {e}")
                 continue
             screen.status(name, "")
             if text:
