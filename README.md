@@ -52,6 +52,7 @@ whispering --speakers        # tell the voices on the other side apart: spk A, B
 whispering --summary         # summarise at the end without asking
 whispering --summarize FILE  # summarise an existing transcript
 whispering --spk-language km # you in English, the other side in Khmer
+whispering --language mixed --km-url <server>  # Khmer and English per piece (khmer-speech server)
 ```
 
 - Finished lines scroll with a timestamp, `mic` in cyan and `spk` in yellow. The grey lines at the bottom show text still being recognised. A line is finalised when the speaker pauses for 0.8 s (change with `--pause`).
@@ -138,31 +139,18 @@ Lemonade's Whisper cannot transcribe Khmer: it answers with invented English, or
 whispering --language km
 ```
 
-This switches both streams to a local Khmer model, [whisper-turbo-khmer-v9](https://huggingface.co/1morecupofhottea/whisper-turbo-khmer-v9) (MIT), a fine-tune of Whisper large-v3-turbo. It runs on the CPU in a small helper, `khmer_server.py`, which `whispering` starts on its own and stops when you quit. Nothing leaves the laptop. Lemonade is not used in this mode.
+This switches both streams to [whisper-turbo-khmer-v9](https://huggingface.co/1morecupofhottea/whisper-turbo-khmer-v9) (MIT), a Khmer fine-tune of Whisper large-v3-turbo. It runs on the CPU in a small helper, `khmer_server.py`, which `whispering` starts on its own and stops when you quit. Nothing leaves the laptop. Lemonade is not used in this mode.
 
-- **First run:** downloads PyTorch (CPU) and the model, about 2 GB in total, so allow a few minutes. Later starts take a few seconds.
+- **The model comes from a local folder.** whispering looks in `~/.local/share/whispering/whisper-turbo-khmer-v9`, or the folder given with `--km-model <folder>` or `WHISPERING_KM_MODEL`. It does not download the model: since 27 Nov 2026 its Hugging Face page no longer serves downloads, so it has to be obtained separately, and we do not host it. If the folder is missing, whispering stops and names the folder it looked in.
+- **First run:** installs PyTorch for the CPU (about 1 GB), so allow a few minutes. Later starts take a few seconds.
 - **Lines:** `whispering` cuts the audio at pauses (0.8 s, change with `--pause`) and sends each piece to the model. There is no live grey preview in this mode; the footer shows `(speaking…)` and `(transcribing…)` instead. Pieces with no voice are dropped, so silence does not produce text.
 - **Accuracy:** on 100 random clips of the FLEURS Khmer test set, about **13% of characters wrong**, against 90 to 102% for Lemonade's Whisper. FLEURS is clearly read speech; real calls (fillers, overlapping voices, phone audio) come out noticeably worse, and names and English words inside Khmer speech are often mangled.
 - **Speed:** about 4 to 5 times faster than real time on a Ryzen AI Max laptop (16 cores). Slower CPUs may fall behind on long calls; `--threads N` on `khmer_server.py` sets the core count.
-- **Model location:** the model downloads to the Hugging Face cache. To use a copy already on disk: `WHISPERING_KM_MODEL=/path/to/whisper-turbo-khmer-v9 whispering --language km`.
-- **One language per side:** each side uses one engine for the whole run. When you speak English and the other side speaks Khmer, use `whispering --spk-language km` (your mic stays on Lemonade's Whisper). `--mic-language km` does the opposite, and `--language km` makes both sides Khmer.
-- **Mixed speech is not handled:** the Khmer model writes English words in Khmer letters, and Lemonade's Whisper turns Khmer into invented English. A sentence that switches language comes out wrong on either engine.
+- **One language per side:** each side uses one engine for the whole run. When you speak English and the other side speaks Khmer, use `whispering --spk-language km` (your mic stays on Lemonade's Whisper). `--mic-language km` does the opposite, and `--language km` makes both sides Khmer. With `km`, English words come out in Khmer letters.
+- **Optional, a khmer-speech server (`--km-url`):** `--km-url <server>` (or `WHISPERING_KM_URL`) sends the Khmer pieces to a khmer-speech-compatible server instead of the built-in engine: `POST <server>/transcribe?language=km|auto` with the same 16 kHz mono PCM, answering `{"text": ...}`. khmer-speech is Innolabs' own speech service, not part of this repository; you don't need it for `--language km`.
+- **Khmer and English on one side (`mixed`):** `--language mixed --km-url <server>` (also per side) lets the server check each piece: English pieces are written by Whisper, Khmer ones by the Khmer model. It needs such a server, because the built-in engine has no language check. The choice is per piece, so a sentence that switches language halfway still comes out in one of the two, and short pieces (a second or two) are more often guessed wrong.
 
-### Testing the Khmer branch
-
-Khmer support is on the `khmer` branch until it has been tested. Either install from the branch:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/jflaflamme/whispering/khmer/install.sh | WHISPERING_BRANCH=khmer sh
-```
-
-or run it from a checkout:
-
-```sh
-git clone https://github.com/jflaflamme/whispering && cd whispering
-git checkout khmer        # or: git pull, on an existing checkout
-./whispering.py --language km
-```
+Khmer support is on the `khmer` branch until it has been tested.
 
 ## Stop invented text in silence (recommended)
 
