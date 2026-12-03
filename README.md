@@ -53,6 +53,8 @@ whispering --summary         # summarise at the end without asking
 whispering --summarize FILE  # summarise an existing transcript
 whispering --spk-language km # you in English, the other side in Khmer
 whispering --language mixed --km-url <server>  # Khmer and English per piece (needs a speech server)
+whispering --later           # record only now, transcribe later (see below)
+whispering --transcribe-queued  # transcribe what --later recorded
 ```
 
 - Finished lines scroll with a timestamp, `mic` in cyan and `spk` in yellow. The grey lines at the bottom show text still being recognised. A line is finalised when the speaker pauses for 0.8 s (change with `--pause`).
@@ -105,6 +107,15 @@ On a checkout: `git fetch && git checkout speakers && ./whispering.py --speakers
 whispering keeps each side's audio next to its transcript, so you can listen back to a passage the transcript got wrong: `2026-10-15_0906.mic.opus` and `.spk.opus`. With `ffmpeg` installed it is compressed to Opus while recording (about 11 MB per hour per side, and Ctrl+C stops at once); without ffmpeg it is saved as WAV (115 MB per hour per side). A run in which nothing was said keeps no audio. The audio is renamed together with the transcript when the summary gives it a topic name.
 
 Turn it off with `--no-audio`, or for good with `keep_audio = off` in `~/.config/whispering/config`. Recordings of other people's voices may need their consent where you are.
+
+## Record now, transcribe later
+
+On battery, or when the GPU is busy or Lemonade is not running, `whispering --later` only records: each side's audio goes to `~/transcripts/YYYY-MM-DD_HHMM.mic.opus` and `.spk.opus` (needs `ffmpeg` for Opus, WAV otherwise), with no transcription, so it uses little power and needs no model. It also writes `YYYY-MM-DD_HHMM.queued.json`, which holds the settings of that run (language per side, `--speakers`, `--voices`, `--pause`, `--threshold`). All the usual options can be given with `--later`; they are applied when the recording is transcribed.
+
+When you are back on power, `whispering --transcribe-queued` transcribes every queued recording in `~/transcripts` (or only the files you name) into the usual `YYYY-MM-DD_HHMM.txt`, with the time of day of each line and both sides in time order, then removes the `.queued.json`. A recording still in progress is skipped, and anything not done when you press Ctrl+C stays queued. A normal live run tells you when recordings are waiting. To have them done without asking, use `--auto-transcribe` (or `auto_transcribe = on` in `~/.config/whispering/config`): at the end of each live run, after the summary question, the waiting recordings are transcribed, unless the laptop is on battery or no engine for them answers.
+
+- English and other Whisper languages go through Lemonade, Khmer through the local Khmer model, speaker letters through the local speaker model, as in a live run.
+- With a speech server (`--km-url <server>`, also spelled `--speech-url`), each Khmer or mixed side is sent to it whole instead, and English sides too when Lemonade is not reachable. That server needs one more endpoint than for live use: `POST <server>/jobs?language=km|auto&speakers=0|1&voices=N` with the whole side as raw 16 kHz mono s16le PCM, answering `{"id": ...}`, and `GET <server>/jobs/<id>` answering `{"status": "queued|running|done|failed", "result": {"turns": [{"start": seconds, "speaker": "A", "text": ...}]}}` once done. Seeing the whole recording at once usually tells the voices apart better than live labels. Such a server only has to know the languages you send it: a Khmer and English one will not write French.
 
 ## Summary at the end of a call
 

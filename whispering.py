@@ -610,6 +610,281 @@ def apply_gain(chunk, gain):
     return a.tobytes()
 
 
+# ---------------------------------------------------------------- RECORD NOW, TRANSCRIBE LATER
+# --later records only the audio (parec + ffmpeg: no Whisper, no GPU, little battery) and leaves
+# <transcript>.queued.json next to it. --transcribe-queued turns each queued recording into the
+# usual transcript afterwards, faster than real time, with the settings chosen when recording.
+
+QUEUED = ".queued.json"
+
+
+def on_battery():
+    for d in Path("/sys/class/power_supply").glob("*"):
+        try:
+            if (d / "type").read_text().strip() == "Mains":
+                return (d / "online").read_text().strip() == "0"
+        except OSError:
+            pass
+    return False
+
+
+def queued_files(folder=Path.home() / "transcripts"):
+    return sorted(folder.glob(f"*{QUEUED}"))
+
+
+async def record_stream(name, source, screen, gain, threshold):
+    """--later: only keep the audio, show whether someone is speaking."""
+    proc = await asyncio.create_subprocess_exec(
+        "parec", "-d", source, "--format=s16le", f"--rate={RATE}", "--channels=1",
+        "--latency-msec=50", "--raw",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,  # Ctrl+C reaches us, and we stop parec ourselves
+    )
+    shown, seconds = None, 0
+    try:
+        while chunk := await proc.stdout.readexactly(CHUNK_BYTES):
+            if gain != 1.0:
+                chunk = apply_gain(chunk, gain)
+            AUDIO[name].writeframes(chunk)
+            seconds += 0.1
+            state = f"(recording {int(seconds) // 60}:{int(seconds) % 60:02d}" \
+                    + (", speaking…)" if rms(chunk) > threshold else ")")
+            if state != shown:
+                screen.status(name, state)
+                shown = state
+    finally:
+        await stop_parec(proc)
+
+
+def read_audio(path):
+    """A kept .opus or .wav side -> 16 kHz mono s16le PCM."""
+    if path.suffix == ".wav" and not shutil.which("ffmpeg"):
+        with wave.open(str(path)) as w:
+            return w.readframes(w.getnframes())
+    return subprocess.run(["ffmpeg", "-loglevel", "error", "-nostdin", "-i", str(path), "-f", "s16le",
+                           "-ar", str(RATE), "-ac", "1", "-"], capture_output=True, check=True).stdout
+
+
+def split_pieces(pcm, threshold, pause):
+    """The live Khmer cutting, on a whole recording: [(start seconds, piece)], at pauses,
+    with 300 ms before the speech, at most KM_MAX_SECONDS, dropping pieces under 300 ms."""
+    pieces, preroll = [], collections.deque(maxlen=3)
+    buf, start, in_speech, speech_ms, silence_ms = bytearray(), 0, False, 0, 0
+    for i in range(0, len(pcm) - CHUNK_BYTES + 1, CHUNK_BYTES):
+        chunk = pcm[i:i + CHUNK_BYTES]
+        if rms(chunk) > threshold:
+            if not in_speech:
+                in_speech, buf, speech_ms = True, bytearray(b"".join(preroll)), 0
+                start = max(0, i // (RATE * 2 // 10) - len(preroll)) / 10
+            speech_ms += 100
+            silence_ms = 0
+        elif in_speech:
+            silence_ms += 100
+        if not in_speech:
+            preroll.append(chunk)
+            continue
+        buf += chunk
+        if silence_ms >= pause * 1000 or len(buf) >= KM_MAX_SECONDS * RATE * 2:
+            if speech_ms >= 300:
+                pieces.append((start, bytes(buf)))
+            in_speech, buf, silence_ms = False, bytearray(), 0
+            preroll.clear()
+    if in_speech and speech_ms >= 300:
+        pieces.append((start, bytes(buf)))
+    return pieces
+
+
+def lemonade_file(server, model, pcm):
+    """One piece through Lemonade's file endpoint (OpenAI /audio/transcriptions)."""
+    wav = __import__("io").BytesIO()
+    with wave.open(wav, "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE)
+        w.writeframes(pcm)
+    boundary = f"whispering{time.time_ns()}"
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"piece.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n").encode() + wav.getvalue() + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(f"{server}/audio/transcriptions", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        return " ".join(json.loads(r.read().decode()).get("text", "").split())
+
+
+def server_recording(url, pcm, lang, speakers, voices, label):
+    """A whole side through the speech server (--km-url): POST /jobs, then GET /jobs/<id>
+    until done. The server cuts, picks the language and labels voices over the whole
+    recording itself. Returns [(start seconds, letter or None, text)]."""
+    q = f"language={KM_LANG.get(lang, 'auto')}&speakers={int(speakers)}&voices={voices}"
+    req = urllib.request.Request(f"{url}/jobs?{q}", data=pcm, headers={"Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        jid = json.loads(r.read().decode())["id"]
+    while True:
+        time.sleep(2)  # one poll every 2 s: a local server, but no need to hammer it
+        j = http_json(f"{url}/jobs/{jid}", timeout=30)
+        if j.get("status") == "done":
+            return [(t["start"], t.get("speaker") if speakers else None, " ".join(t["text"].split()))
+                    for t in j["result"]["turns"] if t.get("text", "").strip()]
+        if j.get("status") in ("failed", "cancelled"):
+            raise RuntimeError(f"the speech server's job {j['status']}: {j.get('error')}")
+        print(f"\r# {label}: {j.get('done_turns', 0)}/{j.get('total_turns') or '?'} turns", end="", flush=True)
+
+
+async def transcribe_queued(spec_path, a, engines):
+    """One queued recording -> its transcript, lines in time order, letters corrected."""
+    spec = json.loads(spec_path.read_text())
+    transcript = Path(spec["transcript"])
+    started = dt.datetime.fromisoformat(spec["started"])
+    lines, merged = [], {}
+    for side, s in spec["sides"].items():
+        audio = next((transcript.with_suffix(f".{side}.{ext}") for ext in ("opus", "wav")
+                      if transcript.with_suffix(f".{side}.{ext}").exists()), None)
+        if not audio:
+            print(f"# {side}: no audio next to {transcript.name}, skipped")
+            continue
+        if subprocess.run(["fuser", str(audio)], capture_output=True).returncode == 0:
+            print(f"# {transcript.name}: still being recorded, skipped")
+            return False
+        lang, labels = s["language"], side in spec.get("speakers", [])
+        if engines["server"] and (lang in KM_LANG or not engines["lemonade"]):
+            turns = await asyncio.to_thread(server_recording, engines["server"], read_audio(audio), lang,
+                                            labels, spec.get("voices", 0), f"{transcript.name} {side}")
+            print()
+            lines += [(start, side, who, text) for start, who, text in turns]
+            continue
+        pieces = split_pieces(read_audio(audio), spec["threshold"], spec["pause"])
+        sp = None
+        if labels:
+            try:
+                sp = await Speakers().start(engines["model_dir"], spec.get("voices", 0))
+            except Exception as e:
+                print(f"# {side}: speaker labels off: {e}")
+        try:
+            for i, (start, pcm) in enumerate(pieces, 1):
+                print(f"\r# {transcript.name} {side}: piece {i}/{len(pieces)}", end="", flush=True)
+                text = (lemonade_file(a.server, a.model, pcm) if lang == "auto"
+                        else await asyncio.to_thread(post_pcm, engines["km_url"], pcm, lang))
+                if text:
+                    who = await sp.label(pcm) if sp else None
+                    lines.append((start, side, who, text))
+            print()
+        finally:
+            if sp:
+                merged[side] = await sp.aliases()
+                await sp.stop()
+    lines.sort(key=lambda x: x[0])
+    tmp = transcript.with_suffix(".txt.part")
+    with open(tmp, "w") as f:
+        for start, side, who, text in lines:
+            ts = (started + dt.timedelta(seconds=start)).strftime("%H:%M:%S")
+            f.write(f"{ts} [{side} {who}] {text}\n" if who else f"{ts} [{side}] {text}\n")
+    tmp.replace(transcript)
+    relabel(transcript, merged)
+    spec_path.unlink()
+    print(f"# {transcript}: {len(lines)} lines")
+    return True
+
+
+def speaker_sides(a, streams):
+    """Which sides get voice labels. "on": the other side of a call, or the mic when it is
+    the only side (a mic in the middle of a meeting room). Each side has its own helper and
+    letters: matching a voice across a room mic and a call line mislabelled people in tests."""
+    mode = a.speakers or (config_value("speakers") or "").lower()
+    mode = {"yes": "on", "true": "on", "1": "on"}.get(mode, mode)
+    return {"on": {"spk"} if "spk" in streams else {"mic"}, "spk": {"spk"},
+            "mic": {"mic"}, "both": {"mic", "spk"}}.get(mode, set()) & set(streams)
+
+
+def record_later(a, streams, pause, threshold, mic_default, spk_default, why):
+    """--later: keep the audio and a queue entry; no transcription now."""
+    if a.no_save:
+        sys.exit("--later keeps the audio to transcribe it later, so it cannot go with --no-save")
+    started = dt.datetime.now()
+    transcript = Path(os.path.expanduser(a.log or f"~/transcripts/{started:%Y-%m-%d_%H%M}.txt"))
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    spec_path = transcript.with_name(transcript.name[:-len(transcript.suffix)] + QUEUED)
+    if transcript.exists() or spec_path.exists():
+        sys.exit(f"{transcript} already exists or is queued: pick another name with -o")
+    spec = {"transcript": str(transcript), "started": started.isoformat(timespec="seconds"),
+            "sides": {n: {"source": src, "language": lang} for n, (src, lang) in streams.items()},
+            "speakers": sorted(speaker_sides(a, streams)), "voices": a.voices,
+            "pause": pause, "threshold": threshold}
+    spec_path.write_text(json.dumps(spec, indent=1) + "\n")  # written first: a crash still leaves it queued
+    screen = Screen(list(streams), None)
+    for name, (src, lang) in streams.items():
+        AUDIO[name] = AudioOut(transcript, name)
+        auto = f" ({why})" if src == {"mic": mic_default, "spk": spk_default}[name] else ""
+        screen.info(f"{name}: {src}{auto} -> {AUDIO[name].path.name} (transcribed later: {lang})")
+    screen.info("recording only, no transcription now. Ctrl+C to stop")
+
+    async def go():
+        tasks = [record_stream(n, src, screen, a.mic_gain if n == "mic" else 1.0, threshold)
+                 for n, (src, _) in streams.items()]
+        try:
+            await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            screen.info("stopping…")
+            raise
+
+    try:
+        asyncio.run(go())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for out in AUDIO.values():
+            out.close()
+        print()
+    print(f"# queued: {spec_path.name}, audio: " + ", ".join(
+        f"{o.path.name} ({o.path.stat().st_size / 1e6:.1f} MB)" for o in AUDIO.values() if o.path.exists()))
+    print("# transcribe it when you have power: whispering --transcribe-queued")
+
+
+def run_queue(a, files):
+    if not files:
+        print("# nothing queued (whispering --later records a call to transcribe later)")
+        return
+    if missing := [str(f) for f in files if not f.exists()]:
+        sys.exit("not found (already transcribed?): " + ", ".join(missing))
+    if on_battery():
+        print("# on battery: transcribing takes a lot of power (Ctrl+C stops; the rest stays queued)")
+    specs = [json.loads(f.read_text()) for f in files]
+    langs = {s["language"] for spec in specs for s in spec["sides"].values()}
+    engines = {"km_url": None, "server": None, "lemonade": False, "model_dir": os.environ.get("WHISPERING_MODEL_DIR") or config_value("model_dir")
+               or str(Path.home() / ".local/share/whispering/models")}
+    if "auto" in langs:
+        try:
+            http_json(f"{a.server}/health", timeout=5)
+            engines["lemonade"] = True
+        except Exception as e:
+            if not a.km_url:
+                sys.exit(f"Lemonade not reachable at {a.server}: {e}\n"
+                         "Start it, or send the recordings to a speech server with --km-url <server>.")
+            print("# no Lemonade: auto sides go to the speech server too (it writes English and Khmer only)")
+    server = None
+    if "mixed" in langs and not a.km_url:
+        sys.exit("a queued recording uses --language mixed, which needs a speech server: add --km-url <server>")
+    if a.km_url and (langs & set(KM_LANG) or not engines["lemonade"]):
+        engines["km_url"] = engines["server"] = a.km_url.rstrip("/")
+        check_km_server(engines["km_url"])
+    elif "km" in langs:
+        engines["km_url"], server = start_khmer_server(Path(a.km_model).expanduser())
+    done = 0
+    try:
+        for f in files:
+            done += bool(asyncio.run(transcribe_queued(f, a, engines)))
+    except KeyboardInterrupt:
+        print("\n# stopped; what is left stays queued")
+    finally:
+        if server:
+            server.terminate()
+    if a.summary:
+        for f, spec in zip(files, specs):
+            t = Path(spec["transcript"])
+            if not f.exists() and t.exists() and t.stat().st_size:
+                offer_summary(t, True)
+    elif done:
+        print("# summarise with: whispering --summarize <transcript>")
+
+
 def main():
     mic_default, spk_default, why = default_sources()
     p = argparse.ArgumentParser(description="Live transcription of mic and speaker monitor via Lemonade.")
@@ -638,9 +913,9 @@ def main():
                    help="language for the other side only (default: --language)")
     p.add_argument("--km-model", default=os.environ.get("WHISPERING_KM_MODEL", str(KM_MODEL_DIR)),
                    help=f"folder holding whisper-turbo-khmer-v9 (default {KM_MODEL_DIR}, env WHISPERING_KM_MODEL)")
-    p.add_argument("--km-url", default=os.environ.get("WHISPERING_KM_URL"),
-                   help="send Khmer pieces to this speech server instead of the built-in engine (see README), "
-                   "e.g. http://127.0.0.1:8090 (env WHISPERING_KM_URL)")
+    p.add_argument("--km-url", "--speech-url", dest="km_url", default=os.environ.get("WHISPERING_KM_URL"),
+                   help="a speech server (see README): live Khmer pieces go to it instead of the built-in engine, "
+                   "and --transcribe-queued sends it whole recordings, e.g. http://127.0.0.1:8090 (env WHISPERING_KM_URL)")
     p.add_argument("--speakers", nargs="?", const="on", choices=["on", "spk", "mic", "both"],
                    help="label voices A, B, C (local, CPU): the other side of a call, or the mic "
                         "when it is the only side (a meeting room: --no-spk --speakers); "
@@ -654,6 +929,13 @@ def main():
                    help=f"Lemonade chat model for summaries (default: summary_model in {CONFIG})")
     p.add_argument("--summarize", metavar="TRANSCRIPT", nargs="+",
                    help="summarise existing transcript file(s) and exit")
+    p.add_argument("--later", action="store_true",
+                   help="record only (no transcription now: little battery, no GPU), queued for --transcribe-queued")
+    p.add_argument("--transcribe-queued", metavar="FILE", nargs="*",
+                   help="transcribe recordings made with --later (default: every *.queued.json in ~/transcripts)")
+    p.add_argument("--auto-transcribe", action="store_true",
+                   help="at the end of a live run, on mains power, transcribe recordings waiting from --later "
+                   "(or auto_transcribe = on in the config)")
     p.add_argument("--list", action="store_true", help="list available sources and exit")
     a = p.parse_args()
 
@@ -666,6 +948,9 @@ def main():
         paths = [Path(f).expanduser() for f in a.summarize]
         summarize(call_files(paths[0]) if len(paths) == 1 else paths)
         return
+    if a.transcribe_queued is not None:
+        run_queue(a, [Path(f).expanduser() for f in a.transcribe_queued] or queued_files())
+        return
 
     streams = {}  # name -> (source, language)
     if not a.no_mic:
@@ -675,13 +960,25 @@ def main():
     if not streams:
         sys.exit("nothing to transcribe")
     langs = {lang for _, lang in streams.values()}
+    pause = a.pause if a.pause is not None else 0.8
+    threshold = a.threshold if a.threshold is not None else 0.01
+    if a.later:
+        if "mixed" in langs and not a.km_url:
+            print("# note: mixed needs --km-url when transcribing the queue", flush=True)
+        return record_later(a, streams, pause, threshold, mic_default, spk_default, why)
+    auto_queue = a.auto_transcribe or (config_value("auto_transcribe") or "").lower() in ("on", "yes", "true", "1")
+    if waiting := queued_files():
+        print(f"# {len(waiting)} recording(s) waiting to be transcribed: "
+              + ("done at the end of this run (on mains power)" if auto_queue else "whispering --transcribe-queued"),
+              flush=True)
 
     ws_url = None
     if "auto" in langs:
         try:
             health = http_json(f"{a.server}/health", timeout=5)
         except Exception as e:
-            sys.exit(f"Lemonade not reachable at {a.server}: {e}")
+            sys.exit(f"Lemonade not reachable at {a.server}: {e}\n"
+                     "To record now and transcribe later: whispering --later")
         loaded = [m.get("model_name") for m in health.get("all_models_loaded", [])]
         if a.model not in loaded:
             print(f"# loading {a.model}…", flush=True)
@@ -705,8 +1002,6 @@ def main():
         turn_detection["silence_duration_ms"] = int(a.pause * 1000)
     if a.threshold is not None:
         turn_detection["threshold"] = a.threshold
-    pause = a.pause if a.pause is not None else 0.8
-    threshold = a.threshold if a.threshold is not None else 0.01
 
     log = None
     if not a.no_save:
@@ -729,13 +1024,7 @@ def main():
         screen.info(f"turn detection: {turn_detection}")
     screen.info("Ctrl+C to stop")
 
-    # Which sides get voice labels. "on": the other side of a call, or the mic when it is
-    # the only side (a mic in the middle of a meeting room). Each side has its own helper and
-    # letters: matching a voice across a room mic and a call line mislabelled people in tests.
-    mode = a.speakers or (config_value("speakers") or "").lower()
-    mode = {"yes": "on", "true": "on", "1": "on"}.get(mode, mode)
-    label_sides = {"on": {"spk"} if "spk" in streams else {"mic"}, "spk": {"spk"},
-                   "mic": {"mic"}, "both": {"mic", "spk"}}.get(mode, set()) & set(streams)
+    label_sides = speaker_sides(a, streams)
     use_speakers = bool(label_sides)
     model_dir = os.environ.get("WHISPERING_MODEL_DIR") or config_value("model_dir") \
         or str(Path.home() / ".local/share/whispering/models")
@@ -798,6 +1087,19 @@ def main():
             keep_audio(Path(log.name))
     if log and os.path.getsize(log.name):
         offer_summary(Path(log.name), a.summary)
+    if auto_queue and (waiting := queued_files()):
+        if on_battery():
+            print(f"# {len(waiting)} recording(s) still queued: on battery, not transcribing now")
+        else:
+            # `uv run` relays the Ctrl+C that ended the call a moment later: let it pass first
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            time.sleep(1)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            print(f"# transcribing {len(waiting)} queued recording(s) (Ctrl+C stops, the rest stays queued)")
+            try:
+                run_queue(a, waiting)
+            except SystemExit as e:  # no engine for them: they stay queued
+                print(f"# not transcribed, still queued: {e}")
 
 
 # ---------------------------------------------------------------- SUMMARY
